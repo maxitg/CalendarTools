@@ -20,6 +20,21 @@ struct List: ParsableCommand {
     @Option(help: "Target number of days off per year.")
     var targetDaysPerYear: Int = 18
 
+    @Flag(help: "List readable calendars and their IDs, then exit.")
+    var listCalendars = false
+
+    @Option(help: """
+    Count leave only from this calendar (exact name or id:<identifier> from --list-calendars). Repeat as needed.
+    By default, count leave from writable, non-subscribed calendars.
+    """)
+    var leaveCalendar: [String] = []
+
+    @Option(help: """
+    Include holidays only from this calendar (exact name or id:<identifier> from --list-calendars). Repeat as needed.
+    By default, include holidays from all readable calendars.
+    """)
+    var holidayCalendar: [String] = []
+
     @Flag(help: "Disable colored output.")
     var noColor = false
 
@@ -27,11 +42,38 @@ struct List: ParsableCommand {
         let tracker = try TimeOffTracker(since: since, targetDaysPerYear: targetDaysPerYear)
         let store = EKEventStore()
         guard authorizeCalendar(store) else { throw ExitCode.failure }
+
+        let calendars = store.calendars(for: .event)
+        if listCalendars {
+            for calendar in calendars {
+                let account = calendar.source?.title ?? ""
+                print(singleLine("id:\(calendar.calendarIdentifier)  \(calendar.title) (\(account))"))
+            }
+            return
+        }
+
+        let sources = calendars.map {
+            CalendarSelection.Source(
+                id: $0.calendarIdentifier,
+                title: $0.title,
+                countsLeaveByDefault: $0.allowsContentModifications && !$0.isSubscribed
+            )
+        }
+        let selection = try CalendarSelection(sources: sources, leave: leaveCalendar, holidays: holidayCalendar)
+        let ids = selection.leaveIDs.union(selection.holidayIDs)
+        let selected = calendars.filter { ids.contains($0.calendarIdentifier) }
         let ranges = tracker.ranges { from, to in
-            // Search all readable calendars, including subscribed company holiday calendars.
-            let predicate = store.predicateForEvents(withStart: from, end: to, calendars: nil)
-            return store.events(matching: predicate).compactMap {
-                TimeOffEvent(title: $0.title, isAllDay: $0.isAllDay, start: $0.startDate, end: $0.endDate)
+            guard !selected.isEmpty else { return [] }
+            let predicate = store.predicateForEvents(withStart: from, end: to, calendars: selected)
+            return store.events(matching: predicate).compactMap { event in
+                guard
+                    let id = event.calendar?.calendarIdentifier,
+                    let parsed = TimeOffEvent(
+                        title: event.title, isAllDay: event.isAllDay, start: event.startDate, end: event.endDate
+                    ),
+                    selection.includes(parsed, from: id)
+                else { return nil }
+                return parsed
             }
         }
 

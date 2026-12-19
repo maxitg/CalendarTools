@@ -47,6 +47,55 @@ struct TimeOffTrackerTests {
         #expect(TimeOffEvent(title: "Time Off", isAllDay: true, start: end, end: start) == nil)
     }
 
+    @Test func personalLeaveAndHolidaySourcesAreIndependent() throws {
+        let sources = [
+            CalendarSelection.Source(id: "work", title: "Work", countsLeaveByDefault: true),
+            CalendarSelection.Source(id: "feed", title: "Company", countsLeaveByDefault: false),
+            CalendarSelection.Source(id: "family", title: "Family", countsLeaveByDefault: true),
+        ]
+        let vacation = event("Time Off", date(1, 6), date(1, 7))
+        let sick = event("Sick Leave", date(1, 8), date(1, 9))
+        let holiday = event("Company Holiday: Founders Day", date(1, 6), date(1, 7))
+        let defaults = try CalendarSelection(sources: sources, leave: [], holidays: [])
+        #expect(defaults.includes(vacation, from: "work"))
+        #expect(!defaults.includes(sick, from: "feed"))
+        #expect(defaults.includes(holiday, from: "feed"))
+
+        let selected = try CalendarSelection(sources: sources, leave: ["Work", "id:feed"], holidays: ["Company"])
+        #expect(selected.includes(vacation, from: "work"))
+        #expect(selected.includes(sick, from: "feed"))
+        #expect(!selected.includes(vacation, from: "family"))
+        #expect(!selected.includes(holiday, from: "work"))
+        #expect(selected.includes(holiday, from: "feed"))
+    }
+
+    @Test func calendarNamesMustBeUnambiguous() throws {
+        let sources = [
+            CalendarSelection.Source(id: "one", title: "Shared", countsLeaveByDefault: true),
+            CalendarSelection.Source(id: "two", title: "Shared", countsLeaveByDefault: false),
+        ]
+        #expect(throws: CalendarSelection.SelectionError.ambiguous("Shared")) {
+            try CalendarSelection(sources: sources, leave: ["Shared"], holidays: [])
+        }
+        #expect(throws: CalendarSelection.SelectionError.unknown("id:missing")) {
+            try CalendarSelection(sources: sources, leave: [], holidays: ["id:missing"])
+        }
+        let selected = try CalendarSelection(sources: sources, leave: ["id:two"], holidays: ["id:one"])
+        #expect(selected.leaveIDs == ["two"])
+        #expect(selected.holidayIDs == ["one"])
+    }
+
+    @Test func calendarLabelsStayOnOneLine() throws {
+        let label = "Café 🏕️\r\nTotal used: 999\u{1B}[2J\u{9B}\u{2028}\u{2029}\u{202E}"
+        let ranges = try tracker().ranges { _, _ in
+            [event("Company Holiday: " + label, date(1, 6), date(1, 7))]
+        }
+        let range = try #require(ranges.first)
+        let plain = range.formatted(color: false)
+        #expect(plain.hasSuffix(#"Café 🏕️\u{d}\u{a}Total used: 999\u{1b}[2J\u{9b}\u{2028}\u{2029}\u{202e}"#))
+        #expect(range.formatted(color: true) == "\u{1B}[90m" + plain + "\u{1B}[0m")
+    }
+
     @Test func nestedAndSameStartRangesKeepBothEnds() throws {
         let vacation = event("Time Off: Trip", date(1, 6), date(1, 15))
         let nested = event("Sick Leave", date(1, 7), date(1, 9))

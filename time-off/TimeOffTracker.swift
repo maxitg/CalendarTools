@@ -1,5 +1,62 @@
 import Foundation
 
+// Calendar publishers can supply both the calendar title and the event label.
+func singleLine(_ text: String) -> String {
+    var result = ""
+    for scalar in text.unicodeScalars {
+        if scalar.properties.generalCategory == .control || scalar.properties.isBidiControl
+            || CharacterSet.newlines.contains(scalar)
+        {
+            result += "\\u{\(String(scalar.value, radix: 16))}"
+        } else {
+            result.unicodeScalars.append(scalar)
+        }
+    }
+    return result
+}
+
+struct CalendarSelection {
+    struct Source {
+        let id: String
+        let title: String
+        let countsLeaveByDefault: Bool
+    }
+
+    enum SelectionError: Error, CustomStringConvertible, Equatable {
+        case unknown(String)
+        case ambiguous(String)
+
+        var description: String {
+            switch self {
+            case let .unknown(value):
+                "Unknown calendar '\(singleLine(value))'. Run time-off --list-calendars to see available calendars."
+            case let .ambiguous(value):
+                "Multiple calendars named '\(singleLine(value))'. Use an ID from time-off --list-calendars."
+            }
+        }
+    }
+
+    let leaveIDs: Set<String>
+    let holidayIDs: Set<String>
+
+    init(sources: [Source], leave: [String], holidays: [String]) throws {
+        func resolve(_ selectors: [String]) throws -> Set<String> {
+            try Set(selectors.map { value in
+                let matches = sources.filter { value.hasPrefix("id:") ? "id:" + $0.id == value : $0.title == value }
+                guard let match = matches.first else { throw SelectionError.unknown(value) }
+                guard matches.count == 1 else { throw SelectionError.ambiguous(value) }
+                return match.id
+            })
+        }
+        leaveIDs = leave.isEmpty ? Set(sources.filter(\.countsLeaveByDefault).map(\.id)) : try resolve(leave)
+        holidayIDs = holidays.isEmpty ? Set(sources.map(\.id)) : try resolve(holidays)
+    }
+
+    func includes(_ event: TimeOffEvent, from id: String) -> Bool {
+        (event.isLeave ? leaveIDs : holidayIDs).contains(id)
+    }
+}
+
 struct TimeOffEvent {
     let start: Date
     let end: Date
@@ -87,7 +144,7 @@ struct DayOffRange {
         formatter.dateStyle = .medium
         var result = String(format: "[%2ld/%2ld]  ", usedDays, totalDays) + formatter.string(from: start)
         if start != end { result += " to " + formatter.string(from: end) }
-        if let name { result += ": " + name }
+        if let name { result += ": " + singleLine(name) }
         return color && usedDays == 0 ? "\u{001B}[90m\(result)\u{001B}[0m" : result
     }
 }
