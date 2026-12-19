@@ -37,6 +37,7 @@ func authorizeCalendar(_ eventStore: EKEventStore) -> Bool {
 
 let dunov = TimeInterval(308)
 let trenov = 16 * dunov
+let earthDay = TimeInterval(24 * 3600)
 let sleepEventName = "Sleep"
 
 // Nights are identified by the local calendar day they start on: the night of `day` ends with the sunrise on the
@@ -132,13 +133,19 @@ func getUserLocation(_ eventStore: EKEventStore, forNightOf day: Date) -> Locati
     return locationData
 }
 
-/// Solar computes the sunrise for the UTC calendar day of the date it is given, so this returns noon UTC of the local
-/// calendar day the night ends on.
-func solarDate(forNightOf day: Date) -> Date {
-    let wakeUpDay = localCalendar.dateComponents([.year, .month, .day], from: addingDays(1, to: day))
-    return utcCalendar.date(
+/// Solar computes the sunrise for the UTC calendar day of the date it is given, so this returns noon UTC of the
+/// calendar day the night ends on at the location (which can be in another time zone, e.g., for an upcoming trip).
+func solarDate(forNightOf day: Date, atLocation location: CLLocationCoordinate2D) -> Date {
+    let nextDay = addingDays(1, to: day)
+    let wakeUpDay = localCalendar.dateComponents([.year, .month, .day], from: nextDay)
+    let date = utcCalendar.date(
         from: DateComponents(year: wakeUpDay.year, month: wakeUpDay.month, day: wakeUpDay.day, hour: 12)
     )!
+    // Solar assumes that the date line is at 180 degrees, but it bends east around places such as Samoa and Kiritimati.
+    // Their clocks are more than a day ahead of the solar time, so Solar would return the sunrise of the following day.
+    let solarOffset = location.longitude / 360 * earthDay
+    let isPastDateLine = Double(localCalendar.timeZone.secondsFromGMT(for: nextDay)) - solarOffset >= earthDay
+    return isPastDateLine ? date.addingTimeInterval(-earthDay) : date
 }
 
 func sleepInterval(
@@ -146,7 +153,9 @@ func sleepInterval(
     atLocation location: CLLocationCoordinate2D,
     withWakeUpOffset wakeUpOffset: TimeInterval
 ) -> DateInterval? {
-    guard let sunrise = Solar(for: solarDate(forNightOf: day), coordinate: location)?.civilSunrise else {
+    guard
+        let sunrise = Solar(for: solarDate(forNightOf: day, atLocation: location), coordinate: location)?.civilSunrise
+    else {
         return nil
     }
     // 68 dunovs -- sleep (should be between 50 and 70)
@@ -196,13 +205,15 @@ func nightsToSchedule(count: Int, at now: Date, sleepEnd: (Date) -> Date?) -> [D
     return (isLastNightOngoing ? [lastNight] : []) + (0 ..< count).map { addingDays($0, to: tonight) }
 }
 
-/// Whether an existing sleep event from `start` to `end` needs to be deleted before creating the `planned` events for
-/// `nights`. That is the case if it starts during these nights (from noon of the first day to noon after the last one),
-/// or if it overlaps one of the planned events (which can start before noon at locations in other time zones).
-func isReplaced(start: Date, end: Date, nights: [Date], planned: [DateInterval]) -> Bool {
-    let windowStart = noon(of: nights.first!)
-    let windowEnd = noon(of: addingDays(1, to: nights.last!))
-    return (windowStart <= start && start < windowEnd) || planned.contains { start < $0.end && $0.start < end }
+/// Whether an existing sleep event starting at `start` needs to be deleted after scheduling the night of `day`.
+/// `plannedStart` is the start of the new sleep event, or nil if there is none.
+func isReplaced(start: Date, forNightOf day: Date, plannedStart: Date?, at now: Date) -> Bool {
+    if let plannedStart = plannedStart {
+        // Nights are a day apart, so the event is for the same night if it starts within half a day from the new one
+        return abs(start.timeIntervalSince(plannedStart)) < earthDay / 2
+    }
+    // Nothing replaces the event, so only delete it if it has not started yet
+    return start >= max(now, noon(of: day)) && start < noon(of: addingDays(1, to: day))
 }
 
 func getBodyCalendar(_ eventStore: EKEventStore) -> EKCalendar? {
@@ -214,29 +225,28 @@ func getBodyCalendar(_ eventStore: EKEventStore) -> EKCalendar? {
     return bodyCalendar
 }
 
-func deleteOldSleepEvents(
+func getSleepEvents(
     _ eventStore: EKEventStore,
     inCalendar calendar: EKCalendar,
-    forNights nights: [Date],
-    replacedBy planned: [DateInterval]
-) {
-    let searchStart = ([noon(of: nights.first!)] + planned.map(\.start)).min()!
-    let searchEnd = ([noon(of: addingDays(1, to: nights.last!))] + planned.map(\.end)).max()!
-    let predicate = eventStore.predicateForEvents(withStart: searchStart, end: searchEnd, calendars: [calendar])
-    let allEvents = eventStore.events(matching: predicate)
-    for event in allEvents
-        where event.title == sleepEventName
-        && isReplaced(start: event.startDate, end: event.endDate, nights: nights, planned: planned)
-    {
-        do {
-            try eventStore.remove(event, span: .thisEvent)
-        } catch {
-            print("Could not remove an existing sleep event: ", error.localizedDescription)
-        }
+    forNights nights: [Date]
+) -> [EKEvent] {
+    // Nights at locations in other time zones can be up to a day away from the local ones
+    let startDate = addingDays(-1, to: nights.first!)
+    let endDate = addingDays(3, to: nights.last!)
+    let predicate = eventStore.predicateForEvents(withStart: startDate, end: endDate, calendars: [calendar])
+    return eventStore.events(matching: predicate).filter { $0.title == sleepEventName }
+}
+
+func deleteSleepEvent(_ eventStore: EKEventStore, _ event: EKEvent) {
+    do {
+        try eventStore.remove(event, span: .thisEvent)
+    } catch {
+        print("Could not remove an existing sleep event: ", error.localizedDescription)
     }
 }
 
-func createSleepEvent(_ eventStore: EKEventStore, inCalendar calendar: EKCalendar, from plan: SleepPlan) {
+/// Returns whether the event was saved.
+func createSleepEvent(_ eventStore: EKEventStore, inCalendar calendar: EKCalendar, from plan: SleepPlan) -> Bool {
     let sleepEvent = EKEvent(eventStore: eventStore)
 
     //  We need to deep copy the location to avoid corrupting the original event
@@ -254,8 +264,10 @@ func createSleepEvent(_ eventStore: EKEventStore, inCalendar calendar: EKCalenda
     sleepEvent.alarms = [EKAlarm(relativeOffset: TimeInterval(-4 * dunov))]
     do {
         try eventStore.save(sleepEvent, span: .thisEvent, commit: true)
+        return true
     } catch {
         print("Could not save an event:", error.localizedDescription)
+        return false
     }
 }
 
@@ -290,28 +302,31 @@ guard let bodyCalendar = getBodyCalendar(eventStore) else {
     exit(1)
 }
 
-let nights = nightsToSchedule(count: nightCount, at: Date()) { night in
+let now = Date()
+let nights = nightsToSchedule(count: nightCount, at: now) { night in
     (try? planSleep(eventStore, forNightOf: night).get())?.interval.end
 }
-let plans = nights.map { planSleep(eventStore, forNightOf: $0) }
-
-deleteOldSleepEvents(
-    eventStore,
-    inCalendar: bodyCalendar,
-    forNights: nights,
-    replacedBy: plans.compactMap { try? $0.get().interval }
-)
+var oldSleepEvents = getSleepEvents(eventStore, inCalendar: bodyCalendar, forNights: nights)
 
 let dayFormatter = makeFormatter("yyyy-MM-dd")
 let timeFormatter = makeFormatter("MM-dd HH:mm")
-for (night, plan) in zip(nights, plans) {
-    switch plan {
+for night in nights {
+    var plannedStart: Date?
+    switch planSleep(eventStore, forNightOf: night) {
     case let .success(plan):
         let start = timeFormatter.string(from: plan.interval.start)
         let end = timeFormatter.string(from: plan.interval.end)
         print("Night of \(dayFormatter.string(from: night)): \(start) - \(end) at \(plan.location.title ?? "?")")
-        createSleepEvent(eventStore, inCalendar: bodyCalendar, from: plan)
+        // Keep the old events unless the new one is saved
+        guard createSleepEvent(eventStore, inCalendar: bodyCalendar, from: plan) else { continue }
+        plannedStart = plan.interval.start
     case let .failure(error):
         print("Night of \(dayFormatter.string(from: night)): \(error)")
     }
+
+    let isOld = { (event: EKEvent) in
+        isReplaced(start: event.startDate, forNightOf: night, plannedStart: plannedStart, at: now)
+    }
+    oldSleepEvents.filter(isOld).forEach { deleteSleepEvent(eventStore, $0) }
+    oldSleepEvents.removeAll(where: isOld)
 }
