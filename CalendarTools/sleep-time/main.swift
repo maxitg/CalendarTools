@@ -374,9 +374,10 @@ for (night, plan) in zip(nights, plans) {
         print("Night of \(dayFormatter.string(from: night)): \(error)")
     }
 
-    let isOld = { (event: EKEvent) in
-        isReplaced(start: event.startDate, forNightOf: night, plannedStart: plannedStart, at: Date())
+    for event in oldSleepEvents
+        where isReplaced(start: event.startDate, forNightOf: night, plannedStart: plannedStart, at: Date())
+    {
+        deleteSleepEvent(eventStore, event)
+        oldSleepEvents.removeAll { $0 === event }
     }
-    oldSleepEvents.filter(isOld).forEach { deleteSleepEvent(eventStore, $0) }
-    oldSleepEvents.removeAll(where: isOld)
 }
