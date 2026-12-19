@@ -133,19 +133,67 @@ func getUserLocation(_ eventStore: EKEventStore, forNightOf day: Date) -> Locati
     return locationData
 }
 
-/// Solar computes the sunrise for the UTC calendar day of the date it is given, so this returns noon UTC of the
-/// calendar day the night ends on at the location (which can be in another time zone, e.g., for an upcoming trip).
-func solarDate(forNightOf day: Date, atLocation location: CLLocationCoordinate2D) -> Date {
-    let nextDay = addingDays(1, to: day)
-    let wakeUpDay = localCalendar.dateComponents([.year, .month, .day], from: nextDay)
-    let date = utcCalendar.date(
-        from: DateComponents(year: wakeUpDay.year, month: wakeUpDay.month, day: wakeUpDay.day, hour: 12)
-    )!
-    // Solar assumes that the date line is at 180 degrees, but it bends east around places such as Samoa and Kiritimati.
-    // Their clocks are more than a day ahead of the solar time, so Solar would return the sunrise of the following day.
-    let solarOffset = location.longitude / 360 * earthDay
-    let isPastDateLine = Double(localCalendar.timeZone.secondsFromGMT(for: nextDay)) - solarOffset >= earthDay
-    return isPastDateLine ? date.addingTimeInterval(-earthDay) : date
+/// Parses an angle such as -1350 or -1181434 (a sign, degrees, minutes, and optional seconds).
+func parseAngle(_ string: some StringProtocol, degreeDigits: Int) -> Double? {
+    let digits = string.dropFirst()
+    guard
+        let degrees = Double(digits.prefix(degreeDigits)),
+        let minutes = Double(digits.dropFirst(degreeDigits).prefix(2))
+    else {
+        return nil
+    }
+    let seconds = Double(digits.dropFirst(degreeDigits + 2)) ?? 0
+    return (string.hasPrefix("-") ? -1 : 1) * (degrees + minutes / 60 + seconds / 3600)
+}
+
+/// Time zones with the coordinates of their main cities, from the time zone database included in macOS.
+let timeZoneLocations: [(timeZone: TimeZone, location: CLLocation)] = {
+    guard let table = try? String(contentsOfFile: "/usr/share/zoneinfo/zone.tab", encoding: .utf8) else {
+        print("Could not read time zone locations, sleep might be off by a day near the date line")
+        return []
+    }
+    return table.split(separator: "\n").filter { !$0.hasPrefix("#") }.compactMap { line in
+        // The columns are a country code, coordinates (e.g., -1350-17144), and a time zone identifier
+        let columns = line.split(separator: "\t")
+        guard
+            columns.count >= 3,
+            let timeZone = TimeZone(identifier: String(columns[2])),
+            let longitudeStart = columns[1].lastIndex(where: { $0 == "+" || $0 == "-" }),
+            let latitude = parseAngle(columns[1][..<longitudeStart], degreeDigits: 2),
+            let longitude = parseAngle(columns[1][longitudeStart...], degreeDigits: 3)
+        else {
+            return nil
+        }
+        return (timeZone, CLLocation(latitude: latitude, longitude: longitude))
+    }
+}()
+
+/// The time zone with the main city closest to the location. It can be wrong near time zone borders, but it is
+/// sufficient to determine which side of the date line the location is on.
+func approximateTimeZone(atLocation location: CLLocationCoordinate2D) -> TimeZone? {
+    let location = CLLocation(latitude: location.latitude, longitude: location.longitude)
+    return timeZoneLocations.min {
+        $0.location.distance(from: location) < $1.location.distance(from: location)
+    }?.timeZone
+}
+
+/// The civil sunrise at the location on the morning the night of `day` ends. The days are the ones at the location,
+/// which can be in another time zone (e.g., for an upcoming trip).
+func sunrise(endingNightOf day: Date, atLocation location: CLLocationCoordinate2D) -> Date? {
+    // Solar computes the sunrise for the UTC calendar day of the date it is given
+    var wakeUpDay = localCalendar.dateComponents([.year, .month, .day], from: addingDays(1, to: day))
+    wakeUpDay.hour = 12
+    let solarDate = utcCalendar.date(from: wakeUpDay)!
+    guard let sunrise = Solar(for: solarDate, coordinate: location)?.civilSunrise else { return nil }
+
+    // Solar assumes that the date line is at 180 degrees, so the sunrise is a day off where the date line bends
+    guard let timeZone = approximateTimeZone(atLocation: location) else { return sunrise }
+    var locationCalendar = Calendar(identifier: .gregorian)
+    locationCalendar.timeZone = timeZone
+    wakeUpDay.hour = 6
+    let daysLate = (sunrise.timeIntervalSince(locationCalendar.date(from: wakeUpDay)!) / earthDay).rounded()
+    if daysLate == 0 { return sunrise }
+    return Solar(for: solarDate.addingTimeInterval(-daysLate * earthDay), coordinate: location)?.civilSunrise
 }
 
 func sleepInterval(
@@ -153,11 +201,7 @@ func sleepInterval(
     atLocation location: CLLocationCoordinate2D,
     withWakeUpOffset wakeUpOffset: TimeInterval
 ) -> DateInterval? {
-    guard
-        let sunrise = Solar(for: solarDate(forNightOf: day, atLocation: location), coordinate: location)?.civilSunrise
-    else {
-        return nil
-    }
+    guard let sunrise = sunrise(endingNightOf: day, atLocation: location) else { return nil }
     // 68 dunovs -- sleep (should be between 50 and 70)
     let sleepDuration = 0x68 * dunov
     return DateInterval(start: sunrise.addingTimeInterval(-sleepDuration + wakeUpOffset), duration: sleepDuration)
@@ -228,11 +272,12 @@ func getBodyCalendar(_ eventStore: EKEventStore) -> EKCalendar? {
 func getSleepEvents(
     _ eventStore: EKEventStore,
     inCalendar calendar: EKCalendar,
-    forNights nights: [Date]
+    forNights nights: [Date],
+    plannedStarts: [Date]
 ) -> [EKEvent] {
-    // Nights at locations in other time zones can be up to a day away from the local ones
-    let startDate = addingDays(-1, to: nights.first!)
-    let endDate = addingDays(3, to: nights.last!)
+    // Include all events that can match in isReplaced
+    let startDate = ([noon(of: nights.first!)] + plannedStarts.map { $0 - earthDay / 2 }).min()!
+    let endDate = ([noon(of: addingDays(1, to: nights.last!))] + plannedStarts.map { $0 + earthDay / 2 }).max()!
     let predicate = eventStore.predicateForEvents(withStart: startDate, end: endDate, calendars: [calendar])
     return eventStore.events(matching: predicate).filter { $0.title == sleepEventName }
 }
@@ -302,17 +347,22 @@ guard let bodyCalendar = getBodyCalendar(eventStore) else {
     exit(1)
 }
 
-let now = Date()
-let nights = nightsToSchedule(count: nightCount, at: now) { night in
+let nights = nightsToSchedule(count: nightCount, at: Date()) { night in
     (try? planSleep(eventStore, forNightOf: night).get())?.interval.end
 }
-var oldSleepEvents = getSleepEvents(eventStore, inCalendar: bodyCalendar, forNights: nights)
+let plans = nights.map { planSleep(eventStore, forNightOf: $0) }
+var oldSleepEvents = getSleepEvents(
+    eventStore,
+    inCalendar: bodyCalendar,
+    forNights: nights,
+    plannedStarts: plans.compactMap { try? $0.get().interval.start }
+)
 
 let dayFormatter = makeFormatter("yyyy-MM-dd")
 let timeFormatter = makeFormatter("MM-dd HH:mm")
-for night in nights {
+for (night, plan) in zip(nights, plans) {
     var plannedStart: Date?
-    switch planSleep(eventStore, forNightOf: night) {
+    switch plan {
     case let .success(plan):
         let start = timeFormatter.string(from: plan.interval.start)
         let end = timeFormatter.string(from: plan.interval.end)
@@ -325,7 +375,7 @@ for night in nights {
     }
 
     let isOld = { (event: EKEvent) in
-        isReplaced(start: event.startDate, forNightOf: night, plannedStart: plannedStart, at: now)
+        isReplaced(start: event.startDate, forNightOf: night, plannedStart: plannedStart, at: Date())
     }
     oldSleepEvents.filter(isOld).forEach { deleteSleepEvent(eventStore, $0) }
     oldSleepEvents.removeAll(where: isOld)
