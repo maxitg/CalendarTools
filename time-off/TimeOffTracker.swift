@@ -83,10 +83,17 @@ struct TimeOffEvent {
 }
 
 struct DayOffRange {
+    // Preserve each event's dates before expanding the overall break to include adjacent weekends.
+    private struct Entry: Hashable {
+        let start: Date
+        let end: Date
+        let name: String?
+        let isLeave: Bool
+    }
+
     let start: Date
     private(set) var end: Date
-    private(set) var name: String?
-    private var namedDays = 0
+    private var entries: Set<Entry>
     private var usedDates: Set<Date>
     private let calendar: Calendar
 
@@ -100,6 +107,8 @@ struct DayOffRange {
 
         // Count the last day only if the event extends past its midnight.
         var last = calendar.startOfDay(for: limit.addingTimeInterval(-1))
+        let name = event.name?.isEmpty == true ? nil : event.name
+        entries = [Entry(start: first, end: last, name: name, isLeave: event.isLeave)]
         while first > since, let previous = calendar.adjacentDay(-1, to: first), calendar.isDateInWeekend(previous) {
             first = previous
         }
@@ -121,8 +130,6 @@ struct DayOffRange {
         start = first
         end = last
         usedDates = used
-        name = event.name
-        if name != nil { namedDays = totalDays }
     }
 
     // Ranges arrive in start order. Count each leave date once, even across overlapping queries.
@@ -130,10 +137,7 @@ struct DayOffRange {
         guard let next = calendar.adjacentDay(1, to: end), other.start <= next else { return false }
         end = max(end, other.end)
         usedDates.formUnion(other.usedDates)
-        if other.namedDays > namedDays {
-            name = other.name
-            namedDays = other.namedDays
-        }
+        entries.formUnion(other.entries)
         return true
     }
 
@@ -142,9 +146,30 @@ struct DayOffRange {
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
         formatter.dateStyle = .medium
-        var result = String(format: "[%2ld/%2ld]  ", usedDays, totalDays) + formatter.string(from: start)
-        if start != end { result += " to " + formatter.string(from: end) }
-        if let name { result += ": " + singleLine(name) }
+        func dates(_ first: Date, _ last: Date) -> String {
+            let from = formatter.string(from: first)
+            return first == last ? from : from + " to " + formatter.string(from: last)
+        }
+
+        let ordered = entries.sorted {
+            if $0.isLeave != $1.isLeave { return $0.isLeave }
+            if $0.start != $1.start { return $0.start < $1.start }
+            if $0.end != $1.end { return $0.end < $1.end }
+            return ($0.name ?? "") < ($1.name ?? "")
+        }
+        let labels: [String]
+        if entries.contains(where: \.isLeave) && entries.contains(where: { !$0.isLeave }) {
+            labels = ordered.map { entry in
+                let category = entry.isLeave ? "Leave" : "Holiday"
+                let label = entry.name.map { " (\(singleLine($0)))" } ?? ""
+                return "\(category) \(dates(entry.start, entry.end))\(label)"
+            }
+        } else {
+            var seen = Set<String>()
+            labels = ordered.compactMap(\.name).filter { seen.insert($0).inserted }.map(singleLine)
+        }
+        var result = String(format: "[%2ld/%2ld]  ", usedDays, totalDays) + dates(start, end)
+        if !labels.isEmpty { result += ": " + labels.joined(separator: " | ") }
         return color && usedDays == 0 ? "\u{001B}[90m\(result)\u{001B}[0m" : result
     }
 }
@@ -214,11 +239,7 @@ struct TimeOffTracker {
             }
             from = to
         }
-        ranges.sort {
-            if $0.start != $1.start { return $0.start < $1.start }
-            if $0.end != $1.end { return $0.end > $1.end }
-            return ($0.name ?? "") < ($1.name ?? "")
-        }
+        ranges.sort { $0.start < $1.start }
 
         var result: [DayOffRange] = []
         for range in ranges {

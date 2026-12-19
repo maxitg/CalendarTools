@@ -12,6 +12,14 @@ struct TimeOffTrackerTests {
         calendar.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour))!
     }
 
+    private func dayLabel(_ day: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateStyle = .medium
+        return formatter.string(from: day)
+    }
+
     private func tracker(since: String? = "2026-01-01", target: Int = 18) throws -> TimeOffTracker {
         try TimeOffTracker(since: since, targetDaysPerYear: target, now: date(7, 3, hour: 23), calendar: calendar)
     }
@@ -108,8 +116,38 @@ struct TimeOffTrackerTests {
             #expect(range.end == date(1, 14))
             #expect(range.totalDays == 9)
             #expect(range.usedDays == 7)
-            #expect(range.name == "Trip")
+            let row = range.formatted(color: false)
+            #expect(row.contains("Leave \(dayLabel(date(1, 6))) to \(dayLabel(date(1, 14))) (Trip)"))
+            #expect(row.hasSuffix("Holiday \(dayLabel(date(1, 6))) (Celebration)"))
         }
+    }
+
+    @Test func longerHolidayKeepsPersonalDatesAndLabels() throws {
+        let holiday = event("Company Holiday: Closure", date(1, 9), date(1, 14))
+        let leave = event("Time Off: Trip", date(1, 8), date(1, 9))
+        for events in [[holiday, leave], [leave, holiday, leave]] {
+            let ranges = try tracker().ranges { _, _ in events }
+            try #require(ranges.count == 1)
+            let row = ranges[0].formatted(color: false)
+            let trip = "Leave \(dayLabel(date(1, 8))) (Trip)"
+            let closure = "Holiday \(dayLabel(date(1, 9))) to \(dayLabel(date(1, 13))) (Closure)"
+            #expect(row.hasPrefix("[ 1/ 6]  "))
+            #expect(row.hasSuffix(": \(trip) | \(closure)"))
+        }
+    }
+
+    @Test func mixedRowShowsUnnamedLeaveWithoutWeekendPadding() throws {
+        let ranges = try tracker().ranges { _, _ in
+            [
+                event("Company Holiday: Holiday", date(1, 12), date(1, 13)),
+                event("Sick Leave", date(1, 9), date(1, 10)),
+            ]
+        }
+        try #require(ranges.count == 1)
+        #expect(ranges[0].totalDays == 4)
+        #expect(ranges[0].usedDays == 1)
+        let row = ranges[0].formatted(color: false)
+        #expect(row.hasSuffix(": Leave \(dayLabel(date(1, 9))) | Holiday \(dayLabel(date(1, 12))) (Holiday)"))
     }
 
     @Test func partialOverlapAndAdjacentHoliday() throws {

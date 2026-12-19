@@ -20,12 +20,12 @@ struct List: ParsableCommand {
     @Option(help: "Target number of days off per year.")
     var targetDaysPerYear: Int = 18
 
-    @Flag(help: "List readable calendars and their IDs, then exit.")
+    @Flag(help: "List readable calendars and their IDs, marking default leave sources, then exit.")
     var listCalendars = false
 
     @Option(help: """
     Count leave only from this calendar (exact name or id:<identifier> from --list-calendars). Repeat as needed.
-    By default, count leave from writable, non-subscribed calendars.
+    Defaults to writable, non-subscribed calendars, including shared calendars. Use IDs to select trusted calendars.
     """)
     var leaveCalendar: [String] = []
 
@@ -44,14 +44,6 @@ struct List: ParsableCommand {
         guard authorizeCalendar(store) else { throw ExitCode.failure }
 
         let calendars = store.calendars(for: .event)
-        if listCalendars {
-            for calendar in calendars {
-                let account = calendar.source?.title ?? ""
-                print(singleLine("id:\(calendar.calendarIdentifier)  \(calendar.title) (\(account))"))
-            }
-            return
-        }
-
         let sources = calendars.map {
             CalendarSelection.Source(
                 id: $0.calendarIdentifier,
@@ -59,6 +51,15 @@ struct List: ParsableCommand {
                 countsLeaveByDefault: $0.allowsContentModifications && !$0.isSubscribed
             )
         }
+        if listCalendars {
+            for (calendar, source) in zip(calendars, sources) {
+                let account = calendar.source?.title ?? ""
+                let marker = source.countsLeaveByDefault ? "[default leave]" : "[holidays only by default]"
+                print(singleLine("id:\(source.id)  \(marker)  \(source.title) (\(account))"))
+            }
+            return
+        }
+
         let selection = try CalendarSelection(sources: sources, leave: leaveCalendar, holidays: holidayCalendar)
         let ids = selection.leaveIDs.union(selection.holidayIDs)
         let selected = calendars.filter { ids.contains($0.calendarIdentifier) }
