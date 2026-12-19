@@ -1,33 +1,34 @@
 import EventKit
 
 func authorizeCalendar(_ eventStore: EKEventStore) -> Bool {
-    let semaphore = DispatchSemaphore(value: 0)
-    var authorizationGranted = false
-    let accessDeniedMessage = "User denied Calendar access"
+    let denied = "Calendar access denied. Allow full access in System Settings under Privacy & Security > Calendars."
+    func report(_ message: String) {
+        FileHandle.standardError.write(Data((message + "\n").utf8))
+    }
 
     switch EKEventStore.authorizationStatus(for: .event) {
     case .notDetermined:
+        let semaphore = DispatchSemaphore(value: 0)
         eventStore.requestFullAccessToEvents { granted, error in
-            if let error = error {
-                print("Error requesting Calendar access: \(error.localizedDescription)")
+            if let error {
+                report("Error requesting Calendar access: \(error.localizedDescription)")
             } else if !granted {
-                print(accessDeniedMessage)
+                report(denied)
             }
-            authorizationGranted = granted
             semaphore.signal()
         }
-        semaphore.wait() // Wait until the user responds
+        semaphore.wait()
+        return EKEventStore.authorizationStatus(for: .event) == .fullAccess
     case .fullAccess:
-        authorizationGranted = true
+        return true
     case .writeOnly:
-        print("Write-only access is insufficient, read access is required")
+        report("Write-only access is insufficient. Allow full access to read calendar events.")
     case .denied:
-        print(accessDeniedMessage)
+        report(denied)
     case .restricted:
-        print("Access to Calendar is restricted")
+        report("Access to Calendar is restricted")
     @unknown default:
-        print("Unknown error occured while accessing Calendar")
+        report("Unknown error accessing Calendar")
     }
-
-    return authorizationGranted
+    return false
 }
