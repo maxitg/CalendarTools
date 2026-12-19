@@ -27,12 +27,9 @@ struct List: ParsableCommand {
         let tracker = try TimeOffTracker(since: since, targetDaysPerYear: targetDaysPerYear)
         let store = EKEventStore()
         guard authorizeCalendar(store) else { throw ExitCode.failure }
-        let calendars = store.calendars(for: .event).filter {
-            !$0.isImmutable && !$0.isSubscribed && $0.allowsContentModifications
-        }
         let ranges = tracker.ranges { from, to in
-            guard !calendars.isEmpty else { return [] }
-            let predicate = store.predicateForEvents(withStart: from, end: to, calendars: calendars)
+            // Search all readable calendars, including subscribed company holiday calendars.
+            let predicate = store.predicateForEvents(withStart: from, end: to, calendars: nil)
             return store.events(matching: predicate).compactMap {
                 TimeOffEvent(title: $0.title, isAllDay: $0.isAllDay, start: $0.startDate, end: $0.endDate)
             }
